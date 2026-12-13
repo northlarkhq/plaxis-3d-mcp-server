@@ -5,8 +5,6 @@
 Tresca downloads the files, checks them and hands them to Claude Desktop. Prefer to install the files yourself?
 See [install-direct.md](install-direct.md) instead.
 
-> The Tresca screenshots were taken with the PLAXIS 2D listing; the PLAXIS 3D listing works the same way.
-
 ---
 
 ## Step 1. Switch on PLAXIS's scripting servers
