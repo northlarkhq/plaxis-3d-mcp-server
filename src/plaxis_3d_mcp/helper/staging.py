@@ -10,6 +10,8 @@ from . import values as v
 # on objects that have it.
 _FLOW_HEAD = ("Href?", "Hinc?", "h_start?", "h_end?")
 _FLOW_DISCHARGE = ("Discharge?", "Qref?", "Qinc?", "q_start?", "q_end?")
+_HEAD_NAMES = tuple(p.rstrip("?") for p in _FLOW_HEAD)  # the catalogue marks them optional ("Href?")
+_DISCHARGE_NAMES = tuple(p.rstrip("?") for p in _FLOW_DISCHARGE)
 _BOUNDARIES = ("BoundaryXMin", "BoundaryXMax", "BoundaryYMin", "BoundaryYMax", "BoundaryZMin", "BoundaryZMax")
 _STRUCTURE = ("Active", "Material")
 CATALOG = (
@@ -47,7 +49,7 @@ KINDS = tuple(kind for kind, _, _ in CATALOG)
 PORE_PRESSURES_FROM_PREVIOUS = 1  # Phase.PorePresCalcType: the phase takes the previous phase's pore pressures
 NOT_USED = "(not used)"  # shown for a value the object's Behaviour or Distribution does not use in that phase
 # the properties that decide which other values of an object are used
-GOVERNING = {"flow_bc": ("Behaviour", "Distribution"), "line_load": ("Distribution",),
+GOVERNING = {"flow_bc": ("Active", "Behaviour", "Distribution"), "line_load": ("Distribution",),
              "surface_load": ("Distribution",), "line_displacement": ("Distribution",),
              "surface_displacement": ("Distribution",), "water_conditions": ("Conditions",)}
 WATER_KINDS = ("water_conditions", "flow_bc", "model_water", "well", "drain")
@@ -94,19 +96,24 @@ def used(kind, prop, mode):
     "Distribution": ...} as read). Unknown or unread modes count as used, so nothing is hidden by a guess.
 
     Flow boundaries: "Head" uses heads, the inflow/outflow-type behaviours use discharges, seepage and closed use
-    neither; "Uniform" uses Href (Discharge/Qref), "Start/end values" h_start/h_end (q_start/q_end), "Increment"
-    Href, Hinc and RefPos (Qref, Qinc, RefPos). Line loads and displacements: the *_end values only when the
+    neither; "Uniform" uses Href (Discharge/Qref), "Start/end values" h_start/h_end (q_start/q_end), "Vertical
+    increment"/"Horizontal increment" Href, Hinc and RefPos (Qref, Qinc, RefPos), "Linear" is not judged; an
+    inactive boundary uses none of its values. Other flow-boundary values (TimeDependency ...) count as used. Line loads and displacements: the *_end values only when the
     distribution is not uniform."""
 
     if governs(kind, prop) or prop in ("Active", "ActiveInFlow", "Material"):
         return True
     if kind == "flow_bc":
+        if mode.get("Active") is False:
+            return False  # an inactive boundary acts on nothing: none of its values is used
+        if prop not in _HEAD_NAMES and prop not in _DISCHARGE_NAMES and prop != "RefPos":
+            return True  # TimeDependency, HeadFunction, HeadMinimum ...: not judged here
         behaviour, distribution = _norm(mode.get("Behaviour")), _norm(mode.get("Distribution"))
         if behaviour in ("seepage", "closed"):
             return False
-        if behaviour == "head" and prop in _FLOW_DISCHARGE:
+        if behaviour == "head" and prop in _DISCHARGE_NAMES:
             return False
-        if behaviour and behaviour != "head" and prop in _FLOW_HEAD:
+        if behaviour and behaviour != "head" and prop in _HEAD_NAMES:
             return False
         if "start" in distribution:
             return prop in ("h_start", "h_end", "q_start", "q_end")

@@ -350,6 +350,69 @@ def mesh_settings(g):
     return out or None
 
 
+# PLAXIS 3D logs its mesh command with named settings: mesh "Coarseness" 0.05 "UseEnhancedRefinements" True ...
+# (or "_mesh ..."); a bare "mesh" keeps the project's current settings.
+_MESH_LINE = re.compile(r"^_?mesh(?:\s+(.*))?$")
+_MESH_WORD = re.compile(r'"([^"]*)"|(\S+)')
+
+
+def _mesh_settings(text):
+    words = [quoted if quoted else plain for quoted, plain in _MESH_WORD.findall(text or "")]
+    out = {}
+    for key, value in zip(words[0::2], words[1::2]):
+        if value.lower() in ("true", "false"):
+            out[key] = value.lower() == "true"
+        else:
+            try:
+                out[key] = float(value)
+            except ValueError:
+                out[key] = value
+    return out
+
+
+def last_mesh(g):
+    """The mesh commands in the saved project's command log (<project>.p3dat/*.p3dlog): a record of how the
+    project was meshed, next to the current settings in Model.MeshOptions (mesh.settings in project_info), which
+    a later change can differ from. {"command", "settings", "element_size_factor",
+    "enhanced_refinement", "note"} for the last mesh command that gave settings (plus "last_command" when a later
+    one gave none), or None."""
+
+    filename = v.plain(v.get(v.get(g, "Project"), "Filename"))
+    if not filename:
+        return None
+    folder = os.path.splitext(filename)[0] + ".p3dat"
+    logs = sorted(glob.glob(os.path.join(folder, "*.p3dlog")), key=os.path.getmtime)
+    last, with_settings = None, None
+    for path in logs[-1:]:
+        try:
+            with open(path, encoding="utf-8", errors="replace") as handle:
+                for line in handle:
+                    match = _MESH_LINE.match(line.strip())
+                    if not match:
+                        continue
+                    last = line.strip()
+                    if match.group(1):
+                        with_settings = (last, _mesh_settings(match.group(1)))
+        except OSError:
+            return None
+    if last is None:
+        return None
+    out = {"note": "From the saved project's command log: changes since the last save are not in it. A bare "
+                   "\"mesh\" uses the settings the project had then (Model.MeshOptions holds the current ones)."}
+    if with_settings:
+        out["command"], settings = with_settings
+        out["settings"] = settings
+        if isinstance(settings.get("Coarseness"), float):
+            out["element_size_factor"] = settings["Coarseness"]
+        if isinstance(settings.get("UseEnhancedRefinements"), bool):
+            out["enhanced_refinement"] = settings["UseEnhancedRefinements"]
+        if last != with_settings[0]:
+            out["last_command"] = last
+    else:
+        out["command"] = last
+    return out
+
+
 def generate_mesh(s, args):
     """PLAXIS 3D's mesh command with its named settings: Coarseness (the relative element size factor: 0.1 very
     coarse, 0.075 coarse, 0.05 medium = PLAXIS's default, 0.035 fine, 0.025 very fine), UseEnhancedRefinements,
@@ -371,6 +434,10 @@ def generate_mesh(s, args):
 
     def runner(server, g, job):
         job.current = {"meshing": True, "settings": settings}
+        try:
+            previous = last_mesh(g) if "Coarseness" not in settings else None
+        except Exception:
+            previous = None
         go_to(g, "mesh")
         started = time.time()
         try:
@@ -384,6 +451,11 @@ def generate_mesh(s, args):
             out["counts_note"] = ("reply is PLAXIS's message from the mesh command; mesh is read from "
                                   "Model.MeshStatus afterwards. PLAXIS 3D can count differently in the two; "
                                   "mesh is the model's stored mesh.")
+        if "Coarseness" not in settings:
+            known = previous.get("command") if previous else None
+            out["mesh_note"] = ("No element_size_factor (Coarseness) given: PLAXIS kept the project's current mesh "
+                                "settings%s. Pass element_size_factor (and enhanced_refinement) to be sure of the "
+                                "factor." % (" (the last saved mesh command was '%s')" % known if known else ""))
         return out
 
     return s.start_job("generate_mesh", {"settings": settings}, runner)

@@ -194,11 +194,10 @@ def staged_objects(g, name):
             out[kind] = found
     soils = out.get("soil") or []
     if soils:
-        from .ops_inspect import water_conditions_name
+        from .ops_inspect import water_of
         waters = []
         for soil in soils:
-            water_name = water_conditions_name(v.name_of(soil) or "")
-            water = v.get(g, water_name) if water_name else None
+            water = water_of(g, soil)
             if water is not None:
                 waters.append(water)
         if waters:
@@ -290,6 +289,21 @@ def _grade(desc, start, end):
     return 0.0
 
 
+def water_owners(g, staged):
+    """{water conditions name: its soil cluster's name} for the tunnel's staged soils."""
+
+    from .ops_inspect import water_of
+    out = {}
+    for soil in staged.get("soil") or []:
+        water = water_of(g, soil)
+        if water is not None:
+            out[v.name_of(water)] = v.name_of(soil)
+    for water in staged.get("water_conditions") or []:  # not reachable from its cluster: by name (Soil_ <-> ...)
+        name = v.name_of(water) or ""
+        out.setdefault(name, name.replace("WaterConditions_", "Soil_"))
+    return out
+
+
 def slice_map(g, desc, staged):
     """[{slice, from, to, <kind>: [names]}] and [{face, station, surface_load: [names]}] for a straight tunnel:
     each staged object goes to the slice its centre lies in along the trajectory; a surface load with no extent
@@ -340,9 +354,10 @@ def slice_map(g, desc, staged):
             invert = min(b["zmin"] for b in boxes.values())
             row["soil_levels"] = {n: [round(b["zmin"] - invert, 3), round(b["zmax"] - invert - rise, 3)]
                                   for n, b in boxes.items()}
+    owners = water_owners(g, staged)
     for water in staged.get("water_conditions") or []:
         name = v.name_of(water)
-        soil = name.replace("WaterConditions_", "Soil_") if name else None
+        soil = owners.get(name)
         if soil in soil_slice:
             slices[soil_slice[soil]].setdefault("water_conditions", []).append(name)
     return slices, [f for f in faces if len(f) > 2], unplaced
@@ -839,8 +854,10 @@ def stage_tunnel(s, args):
             names = [n for n in names if n in levels and levels[n][1] <= float(below) + 0.01]
         return names
 
+    owners = water_owners(g, staged)
+
     def water_of(row, soil_names):
-        return [w for w in row.get("water_conditions", []) if w.replace("WaterConditions_", "Soil_") in soil_names]
+        return [w for w in row.get("water_conditions", []) if owners.get(w) in soil_names]
 
     done_excavating = []
     for i in excavate:
@@ -915,12 +932,14 @@ def stage_tunnel(s, args):
                 "%s follow(s) this phase and was calculated: PLAXIS then stores staged values in every phase, so "
                 "these changes do not reach it by inheritance. Stage the same change there too (or check with "
                 "read_values), then calculate them again." % ", ".join(later))
-        try:
-            phase.setproperties("ShouldCalculate", True)  # PLAXIS does not re-mark a staged phase by itself
+        from .ops_edit import set_should_calculate
+        problem = set_should_calculate(g, phase)  # PLAXIS does not re-mark a staged phase by itself
+        if problem is None:
             out["marked_for_calculation"] = True
-        except Exception:
+        else:
             out["recalculate_note"] = ("Calculate %s by name: PLAXIS does not mark a phase for calculation when its "
-                                       "staged values change." % v.name_of(phase))
+                                       "staged values change, and marking it failed (%s)." % (v.name_of(phase),
+                                                                                              problem))
     return out
 
 

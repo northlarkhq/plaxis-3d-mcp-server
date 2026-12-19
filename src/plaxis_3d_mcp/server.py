@@ -98,7 +98,8 @@ def build_server(hub: Hub) -> FastMCP:
 
     @mcp.tool(annotations=READ)
     async def project_info(target: Target = "input") -> dict:
-        """The open project: file, title, company, description, units, mesh, phases (Input); in Output the
+        """The open project: file, title, company, description, units, mesh, last_mesh (the last mesh command in
+        the saved project's command log), phases (Input); in Output the
         project's name and the phase on display (from Output's window title) and the number of phases."""
         def info() -> dict:
             out = hub.call(target, "project_info", {})
@@ -111,8 +112,9 @@ def build_server(hub: Hub) -> FastMCP:
     @mcp.tool(annotations=DESTRUCTIVE)
     async def open_project(path: str, target: Target = "input", wait_seconds: float = 45) -> dict:
         """Open a .p3d project in Input (to model) or in Output (to read its results). A relative path is in
-        the working directory. Unsaved changes in the program are lost. Runs as a job (a large 3D project can take
-        a minute or more)."""
+        the working directory. Unsaved changes in the program are lost (replaced_note names the project closed, or
+        says it was reopened; a converted copy from another PLAXIS version is reported). Runs as a job (a large 3D
+        project can take a minute or more)."""
         file = _checked(ws.project_file, path)
         if not file.is_file():
             raise ToolError(f"NOT_FOUND: no project at {file}.")
@@ -160,7 +162,9 @@ def build_server(hub: Hub) -> FastMCP:
 
     @mcp.tool(annotations=WRITE)
     async def recover_project() -> dict:
-        """Recover the Input project from PLAXIS's automatic recovery copy (after a crash)."""
+        """Recover the Input project from PLAXIS's automatic recovery copy (after a crash). With unsaved changes
+        in the open project PLAXIS asks in a dialog first (Save / Do not save / Cancel), which blocks Input until
+        someone answers it: save or close the project before calling this."""
         return await _run(hub.call, "input", "recover_project", {})
 
     # -- reading the model ------------------------------------------------------------------------
@@ -217,7 +221,8 @@ def build_server(hub: Hub) -> FastMCP:
         the phase or inherited through PreviousPhase; inherited_from says where), or with inherited=false only
         what is set in each phase. Model fixities: paths=["Deformations"], properties=["BoundaryXMin"]; global
         water level: paths=["Water"], properties=["GlobalWaterLevel"]; mesh settings: paths=["Model.MeshOptions"],
-        properties=["Coarseness"]."""
+        properties=["Coarseness"]. With phases, a parent cut into pieces (FBC107 -> FBC107_1, and a piece shared
+        with another feature, FBC107_FBChalf_1) is read per piece (pieces)."""
         return await _run(hub.call, target, "read_values",
                           _args(paths=paths, properties=properties, phases=phases, inherited=inherited))
 
@@ -233,8 +238,10 @@ def build_server(hub: Hub) -> FastMCP:
         ...), the global water level ({"path": "Water", "property": "GlobalWaterLevel"}), material parameters.
         A note says when a value is not used by the object's Distribution there. Failures are reported per change,
         the rest still applies. A parent object cut into pieces (an interface IntXpos -> IntXpos_1, IntXpos_2...)
-        gets a staged change on every piece. Setting a material's Identification renames it (PLAXIS names it after
-        the Identification: "Fill MC" -> FillMC); later changes in the same list follow the new name."""
+        gets a staged change on every piece (each with its own before). Changes with a phase run in staged
+        construction (switched to); changes without one run first, in the current mode (geometry needs structures
+        or soil mode); results keep the order given. Setting a material's Identification renames it (PLAXIS names
+        it after the Identification: "Fill MC" -> FillMC); later changes in the same list follow the new name."""
         return await _run(hub.call, "input", "set_values", _args(changes=changes, phase=phase))
 
     @mcp.tool(annotations=WRITE)
@@ -304,7 +311,8 @@ def build_server(hub: Hub) -> FastMCP:
         global water level, loads, anchors' prestress... (kinds: soil, water_conditions, model_boundaries,
         model_water, flow_bc, interface, surface_load, line_load, point_load, surface_displacement,
         line_displacement, point_displacement, plate, beam, embedded_beam, anchor, cable, geogrid, contraction,
-        volume_strain, well, drain; default all). objects limits it to some objects. dry_run lists what would
+        volume_strain, well, drain; default all). objects limits it to some objects (a soil volume brings its
+        water conditions, when that kind is copied: water_conditions_included). dry_run lists what would
         change. Every write is read back. Runs as a job (thousands of values on a big model: allow minutes)."""
         return _job_outcome(await _run(hub.run_job, "input", "copy_staging",
                                        _args(from_phase=from_phase, to_phases=to_phases, kinds=kinds,
@@ -315,7 +323,10 @@ def build_server(hub: Hub) -> FastMCP:
     async def compare_phases(phase_a: str, phase_b: str, kinds: list[str] | None = None,
                              objects: list[str] | None = None, wait_seconds: float = 30) -> dict:
         """What differs between two phases: staged values that apply in each (own or inherited, same kinds
-        as copy_staging) and the phase settings (calculation type, pore pressures, Deform settings...)."""
+        as copy_staging) and the phase settings (calculation type, pore pressures, Deform settings...).
+        objects naming a soil volume also compares its water conditions, when that kind is compared
+        (water_conditions_included); a parent's name covers its staged pieces, and names that matched nothing are
+        listed (objects_not_found)."""
         return _job_outcome(await _run(hub.run_job, "input", "compare_phases",
                                        _args(phase_a=phase_a, phase_b=phase_b, kinds=kinds, objects=objects),
                                        wait_seconds))
@@ -416,7 +427,8 @@ def build_server(hub: Hub) -> FastMCP:
         """Generate the 3D mesh. element_size_factor is PLAXIS's Coarseness: 0.1 very coarse, 0.075 coarse,
         0.05 medium (PLAXIS's default), 0.035 fine, 0.025 very fine; left out, the current setting is used.
         settings may add EMRGlobalScale, EMRMinElementSize, UseSweptMeshing, UseEnhancedRefinements. Runs as a
-        job (minutes on a big model); the result gives the element and node count and the settings used."""
+        job (minutes on a big model); the result gives the element and node count and the settings used. Without
+        element_size_factor PLAXIS keeps the project's current settings (mesh_note)."""
         return _job_outcome(await _run(hub.run_job, "input", "generate_mesh",
                                        _args(element_size_factor=element_size_factor,
                                              enhanced_refinement=enhanced_refinement, settings=settings),
@@ -626,7 +638,11 @@ def build_server(hub: Hub) -> FastMCP:
         """Checks of the Input model.
         - phase_chain: each phase's staging against its previous phase (values that apply, own or inherited):
           what changes per phase, by kind, and phases that look staged from the wrong parent. Water values are
-          skipped for phases that take pore pressures from the previous phase. Runs as a job (slow on big
+          skipped for phases that take pore pressures from the previous phase, and otherwise compared with the
+          last phase that calculated them (water_compared_with). water_check names phases with active soil
+          volumes set Dry, horizontal head boundaries off their own level, or an excavation (since that last
+          phase) without an active head at its new level, with one covering only part of it, or with an old one
+          left on above it; it reads what it needs even when kinds leaves those out. Runs as a job (slow on big
           models: roughly 10-20 ms per value and phase; e.g. 5 phases x 1,800 values took 100 s).
         - design_approach: partial factors of each design approach, which phases use one, whether factors
           above 1 have material links (PLAXIS cannot report links: only those made with factor_links are

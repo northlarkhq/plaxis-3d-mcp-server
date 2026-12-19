@@ -80,7 +80,9 @@ def test_one_failing_change_does_not_stop_or_hide_the_others(input_session, monk
         {"path": "Phase_2", "property": "PorePresCalcType", "value": 1},
         {"path": "WaterConditions_1_1", "property": "Conditions", "value": "Dry", "phase": "Phase_2"},
         {"path": "Soil_1_1", "property": "Active", "value": False, "phase": "Phase_2"}]})
-    assert out["changed"] == 2 and out["failed"] == 1
+    # Soil_1_1 is already inactive in Phase_2: written, but reported unchanged (nothing to recalculate)
+    assert out["changed"] == 1 and out["unchanged"] == 1 and out["failed"] == 1
+    assert out["results"][2]["unchanged"] is True
     assert "Invalid enum value" in out["results"][1]["error"]
     assert out["results"][2]["value"] is False  # the change after the failure was still made
 

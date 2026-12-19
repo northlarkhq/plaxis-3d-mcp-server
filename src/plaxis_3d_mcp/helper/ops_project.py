@@ -26,8 +26,14 @@ def project_info(s, args):
                     units[key] = value
             if units:
                 out["units"] = units
-        from .ops_calc import model_state
+        from .ops_calc import model_state, last_mesh
         out.update(model_state(s.g))
+        try:
+            mesh = last_mesh(s.g)
+        except Exception:
+            mesh = None
+        if mesh:
+            out["last_mesh"] = mesh
         if s.state.get("refused_phases"):
             out["refused_in_last_calculation"] = s.state["refused_phases"]
     try:
@@ -39,6 +45,13 @@ def project_info(s, args):
     return out
 
 
+def _forget_renames():
+    """Renames tracked for one project (name clashes, staged names lagging) do not apply to the next."""
+
+    from .ops_edit import forget_renames
+    forget_renames()
+
+
 def open_project(s, args):
     path = args.get("path")
     if not path or not os.path.isfile(path):
@@ -46,12 +59,43 @@ def open_project(s, args):
 
     def runner(server, g, job):
         job.current = {"opening": path}
+        _forget_renames()
+        previous = None
+        if s.program == "input":
+            try:
+                previous = v.plain(v.get(v.get(g, "Project"), "Filename"))
+            except Exception:
+                previous = None
         try:
             reply = server.open(path)
+            s.refresh_pending = True  # the main connection's proxies belong to the previous project
         except Exception as exc:
             raise from_plaxis(exc, "PLAXIS %s could not open %s." % (s.program.title(), os.path.basename(path)))
         s.state.clear()  # plots and other per-project memory belong to the previous project
-        return {"opened": path, "reply": v.plain(reply)}
+        out = {"opened": path, "reply": v.plain(reply)}
+        if s.program == "input":
+            if previous and os.path.normcase(os.path.abspath(previous)) == os.path.normcase(os.path.abspath(path)):
+                out["reopened"] = True
+                out["replaced_note"] = ("%s was already open; PLAXIS reopened it from disk without asking to save, "
+                                        "so changes made since it was last saved, if any, are lost."
+                                        % os.path.basename(path))
+            elif previous:
+                out["replaced"] = previous
+                out["replaced_note"] = ("PLAXIS Input had %s open; PLAXIS closed it without asking to save, so "
+                                        "changes made since it was last saved, if any, are lost; what was saved is "
+                                        "unaffected." % os.path.basename(previous))
+            try:
+                actual = v.plain(v.get(v.get(g, "Project"), "Filename"))
+            except Exception:
+                actual = None
+            if actual and os.path.normcase(os.path.abspath(actual)) != os.path.normcase(os.path.abspath(path)):
+                out["file_open"] = actual
+                if "_converted" in os.path.basename(actual).lower():
+                    out["converted_note"] = ("PLAXIS opened a converted copy (%s): the project came from another "
+                                             "PLAXIS version, and a converted project usually has no results until "
+                                             "it is calculated again. Check list_phases before using results."
+                                             % os.path.basename(actual))
+        return out
 
     return s.start_job("open_project", {"path": path}, runner, exclusive=True)
 
@@ -59,6 +103,7 @@ def open_project(s, args):
 def new_project(s, args):
     if s.program != "input":
         raise HelperError("WRONG_PROGRAM", "New projects are made in PLAXIS Input.")
+    _forget_renames()
     try:
         reply = s.server.new()
     except Exception as exc:
@@ -73,6 +118,7 @@ def close_project(s, args):
     except Exception as exc:
         raise from_plaxis(exc, "PLAXIS %s could not close the project." % s.program.title())
     s.state.clear()
+    _forget_renames()
     return {"closed": True, "reply": v.plain(reply)}
 
 
@@ -83,6 +129,7 @@ def recover_project(s, args):
         reply = s.server.recover()
     except Exception as exc:
         raise from_plaxis(exc, "PLAXIS Input could not recover the project.")
+    _forget_renames()
     return {"recovered": True, "reply": v.plain(reply)}
 
 
@@ -107,6 +154,8 @@ def save_project(s, args):
         before = os.path.getmtime(target) if os.path.isfile(target) else None
         try:
             reply = g.save(path) if path else g.save()
+            if path:
+                s.refresh_pending = True  # saved under a new name on this job's connection
         except Exception as exc:
             raise from_plaxis(exc, "PLAXIS Input could not save the project.")
         text = str(v.plain(reply)).lower()

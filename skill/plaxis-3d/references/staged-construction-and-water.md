@@ -28,7 +28,7 @@ A common pattern; the user's design decides the real sequence.
 1. **Initial phase**: K0 procedure (or gravity loading for sloping ground), phreatic water level, no design approach.
 2. **Wall installation and surcharge**: activate wall plates (or the shaft lining) and their interfaces, surcharge loads; sometimes a "wished-in-place" wall with its material changed from soil.
 3. **First excavation**: often with `Deform.ResetDisplacementsToZero = true` so wall movements count from the start of excavation.
-4. For each support level: **excavate** to a level below the support (deactivate the soil volumes, make their water Dry, update the water level or flow boundaries), then **install the support** (activate ring beams, struts, walers or slabs; set prestress).
+4. For each support level: **excavate** to a level below the support (deactivate the soil volumes, make their water Dry, keep every active volume below the excavation level wet, update the water level or flow boundaries), then **install the support** (activate ring beams, struts, walers or slabs; set prestress).
 5. **Final excavation level** and base slab or base grout.
 6. **Permanent works and removal of temporary supports**: cast slabs, remove struts, backfill.
 7. **Long-term** stage if needed (reduced long-term stiffness of concrete, drained parameters, long-term water level).
@@ -42,7 +42,7 @@ Name phases by what they do and the level (e.g. "Excavate to -8.5", "Install S2"
   `list_objects(kind="soil", x_range=[-14, 14], y_range=[-14, 14], z_range=[-8.5, -1.55], mode="inside", phase=..., compact=true)`.
   `mode="inside"` lists objects entirely in the box; `"intersects"` also those crossing it. The box of a curved volume is its bounding box: check the result is what you meant (count, levels).
 - Names change after remeshing or geometry changes: re-find objects after either.
-- The water conditions of a soil volume are named after it, with every `Soil_` replaced by `WaterConditions_`: `Soil_1_Soil_5_1` -> `WaterConditions_1_WaterConditions_5_1`. Handle them together.
+- Handle a soil volume and its water conditions together. Reach them as `<Soil>.WaterConditions`; their name usually follows the volume's (every `Soil_` replaced by `WaterConditions_`: `Soil_1_Soil_5_1` -> `WaterConditions_1_WaterConditions_5_1`) but not after a rename. `list_objects(kind="water_conditions", phase=...)` gives each entry's volume as `soil`; it must list as many entries as `list_objects(kind="soil", phase=...)` with the same phase.
 - An object that is never active in any phase is worth reporting to the user (do not delete it unasked).
 
 ## Extending or adding a structure
@@ -79,7 +79,19 @@ Name phases by what they do and the level (e.g. "Excavate to -8.5", "Install S2"
 - Each soil volume has water conditions (named as above) with `Conditions` such as `"Global level"`, `"Dry"`, `"Head"` (with `Level`), `"User-defined"` (with `Pref`, `Pinc`, `RefPos`), and others. Values a condition does not use show as `"(not used)"` in comparisons and are not copied.
 - Excavated (inactive) volumes are normally `"Dry"` in the phase they are excavated and later (cumulative). An inactive volume's water condition stays Dry; do not try to give it a head.
 - Inside a dewatered shaft or excavation, the remaining soil below formation level often takes `"Head"` at the dewatered level (or follows a flow calculation); agree the approach with the user.
-- **Setting `Conditions` can change `Active` in that phase** (PLAXIS behaviour: e.g. Global level on an inactive volume can switch it on; Dry can switch it off). After setting water conditions, read `Active` back and correct it if needed.
+- **Setting `Conditions` changes the water conditions' own `Active` in that phase** (PLAXIS behaviour: Dry switches it off, Global level on); `set_values` returns it as `Active_after`. That is not the soil volume's `Active`: read `<Soil>.Active` for that and correct it if it changed. The `Active` in `list_objects(kind="water_conditions", ...)` is the water conditions' own.
+
+### Water conditions in staged excavation
+
+- `"Dry"` only for volumes that are excavated, or that really carry no water. Every **active** volume at or below the phase's water level or excavation head keeps `"Global level"` (or its own `"Head"`/level): soil below the final and each intermediate excavation level, and soil between two walls.
+- The rule applies to phases that calculate pore pressures (phreatic or steady-state flow). A phase on "Use pressures from previous phase" ignores its own water values: report a Dry backfill there, it is not a break.
+- A head boundary on the excavation surface does not make the soil below it wet: Dry soil there carries no pore pressure, and passive resistance is wrong.
+- After a geometry change or remesh, re-check water conditions with `Active` and `Material` for every volume in the changed zone, in every phase, and the `Href` of flow boundaries on moved surfaces.
+
+### Before calculating each excavation phase
+
+1. `check_model(check="phase_chain")`: `water_check` names the phases with a water finding; their entries hold `active_dry_clusters` (active volumes set Dry, with their x, y, z extent), `head_not_at_surface_level` (horizontal head boundaries whose single head (Uniform, Start/end values with h_start = h_end, or Vertical/Horizontal increment with Hinc 0) is not their own z) and `head_inside_active_soil` (active horizontal head boundaries with active soil on them, e.g. a level's boundary switched on before it is dug). In a steady-state phase, each excavation surface left by what was dug since the last phase that calculated pore pressures (`compared_with`; bases of dug volumes, not where more dug soil lies right below or soil stays on, e.g. a berm) is checked, per level (`levels`), for `no_head_at_excavation_level` (no active head boundary on it), `head_covers_part_of_excavation` (head boundaries at that level cover only part of it in plan: `covered_fraction`) and `head_above_excavation_level` (active head boundaries above it, over it in plan, usually the previous excavation surface's left on). Plan areas come from bounding boxes: a boundary cut diagonally, or a curved outline, is only approximated; soils and boundaries around the excavation (a soil ring around a shaft, the ground surface with the shaft cut out) are left out. It looks only at horizontal boundaries: read `list_objects(kind="flow_bc", phase=...)` for sloping or vertical ones. Water is compared with the last phase that calculated pore pressures (`water_compared_with`), not with a parent on "Use pressures from previous phase".
+2. `compare_phases(<that phase>, <phase>, kinds=["soil", "water_conditions", "flow_bc"])`: only the newly excavated volumes become inactive and Dry; the head boundary on the new excavation surface is active at the new level; the previous one is off. An inactive flow boundary's values show as "(not used)" and are not compared.
 
 ### Flow boundary conditions (steady-state phases)
 

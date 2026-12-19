@@ -1,8 +1,26 @@
 """Reading the model: phases, materials, objects, any property, at any phase."""
 
+import re
+
 from .errors import HelperError
 from .session import READ
 from . import values as v
+
+# PLAXIS's default geometry names (Line_3, Surface_2, Volume_7) carry one number, soil volumes from boreholes two
+# (Soil_1_2); pieces made in mesh and staged construction modes add one more (Surface_2_1, Plate_1_1, FBC94_1).
+_DEFAULT_GEOMETRY = re.compile(r"^((Point|Line|Polycurve|Surface|Polygon|Volume|BoundaryLine|BoreholeVolume|"
+                               r"BoreholePolygon|Borehole|Cylinder|Sphere|Cone|Arc|Box)_\d+|Soil_\d+_\d+)$")
+_PIECE_NAME = re.compile(r"^(.+?)_(\d+)$")
+
+
+def piece_base(name):
+    """The name a mesh/staged-construction piece name belongs to (Surface_3_1 -> Surface_3, Exc_1 -> Exc), or None
+    for a name that is not a piece's."""
+
+    if not name or _DEFAULT_GEOMETRY.match(name):
+        return None
+    match = _PIECE_NAME.match(name)
+    return match.group(1) if match else None
 
 # kind -> PLAXIS 3D collections holding it. Geometry (points ... volumes) exists in the soil and structures modes;
 # the staged features (soils, plates, loads ...) in every mode.
@@ -57,15 +75,36 @@ def water_conditions_name(soil_name):
     return soil_name.replace("Soil_", "WaterConditions_") if soil_name.startswith("Soil_") else None
 
 
-def water_conditions(g):
-    for index, soil in enumerate(list(v.get(g, "Soils") or [])):
+def water_of(g, soil):
+    """A soil cluster's water conditions: soil.WaterConditions (seen live in PLAXIS 3D 2025.1), else the object
+    named after the cluster (a fallback: a renamed cluster keeps its water conditions' old name), else None."""
+
+    try:
+        water = soil.WaterConditions
+    except Exception:
+        water = None
+    if water is None:
         name = water_conditions_name(v.name_of(soil) or "")
-        if not name:
-            continue
-        try:
-            yield "Soils->WaterConditions", index, getattr(g, name)
-        except Exception:
-            continue
+        if name:
+            try:
+                water = getattr(g, name)
+            except Exception:
+                water = None
+    return water
+
+
+def soil_water(g):
+    """(index, soil cluster, its water conditions) for every cluster that has them."""
+
+    for index, soil in enumerate(list(v.get(g, "Soils") or [])):
+        water = water_of(g, soil)
+        if water is not None:
+            yield index, soil, water
+
+
+def water_conditions(g):
+    for index, _soil, water in soil_water(g):
+        yield "Soils->WaterConditions", index, water
 
 
 MODEL_STAGED = (("model_boundaries", "Deformations"), ("model_boundaries", "GroundwaterFlow"), ("model_water", "Water"))
@@ -155,9 +194,10 @@ def phases_of(g):
         return list(g.Phases)
     except Exception as first:
         try:
-            g.gotostages()  # Input only; elsewhere (Output, no project) the first error stands
+            from .ops_edit import go_to  # late import: ops_edit imports this module
+            go_to(g, "staged_construction")  # Input only; elsewhere (Output, no project) the first error stands
         except Exception as second:
-            text = str(second)
+            text = str(second) + " " + str(getattr(second, "message", ""))
             if "must be generated" in text or "generate" in text.lower():
                 # e.g. a tunnel changed and not generated: PLAXIS refuses staged construction for the whole model
                 from .errors import from_plaxis
@@ -290,16 +330,8 @@ def read_values(s, args):
     applies = args.get("inherited", True) is not False
     rows, parents = [], {}
     from . import staging  # late import: staging imports this module
-    for path in paths:
-        row = {"path": path}
-        try:
-            obj = v.resolve(s.g, path)
-        except HelperError as exc:
-            row["error"] = exc.message
-            if exc.code == "NOT_FOUND" and s.program == "input" and _mode_only_object(exc.message):
-                row["hint"] = MODE_HINT
-            rows.append(row)
-            continue
+
+    def read_one(obj, path):
         values, inherited = {}, {}
         for prop in properties:
             try:
@@ -320,14 +352,69 @@ def read_values(s, args):
                     values[prop] = cells
                 else:
                     target = v.resolve(obj, prop, label=path)
-                    values[prop] = v.plain(target)
+                    if v.is_staged(target) or type(target).__name__ == "PlxStagedIPList":
+                        # a value per phase: the one PLAXIS shows without a phase is no phase's
+                        values[prop] = {"staged": True, "note": v.STAGED_NOTE}
+                    else:
+                        values[prop] = v.plain(target)
             except HelperError as exc:
                 values[prop] = {"error": exc.message}
                 if exc.code == "NOT_FOUND" and s.program == "input" and _mode_dependent(obj, prop):
                     values[prop]["hint"] = MODE_HINT
-        row["values"] = values
-        if inherited:
-            row["inherited_from"] = inherited
+        return values, inherited
+
+    for path in paths:
+        row = {"path": path}
+        try:
+            obj = v.resolve(s.g, path)
+        except HelperError as exc:
+            row["error"] = exc.message
+            from .ops_edit import lag_hint, _piece_words
+            lagging = lag_hint(s.g, exc.message) if exc.code == "NOT_FOUND" and s.program == "input" else None
+            if lagging:
+                row["hint"] = lagging
+            elif exc.code == "NOT_FOUND" and s.program == "input" and _mode_only_object(exc.message):
+                row["hint"] = MODE_HINT
+            elif exc.code == "NOT_FOUND" and s.program == "input" and _piece_words(path.split(".", 1)[0], s.g):
+                head = path.split(".", 1)[0]
+                words = _piece_words(head, s.g)
+                try:
+                    pieces_here = s.g.Phases is not None  # phases (and pieces) exist in mesh/staged modes only
+                except Exception:
+                    pieces_here = False
+                if not words.startswith("perhaps"):
+                    row["hint"] = "%s: %s." % (head, words)
+                elif phases or pieces_here:
+                    row["hint"] = ("%s looks like a staged piece's name (%s), but there is no such piece: "
+                                   "list_objects shows the names." % (head, words))
+                else:
+                    row["hint"] = ("%s looks like a piece PLAXIS makes in mesh and staged construction modes (%s): "
+                                   "give phases to read it there, or read the feature itself." % (head, words))
+            rows.append(row)
+            continue
+        pieces = []
+        if phases:
+            from .ops_edit import staged_pieces  # late import: ops_edit imports this module
+            try:
+                pieces = staged_pieces(s.g, obj)
+            except Exception:
+                pieces = []
+        if pieces:  # a parent cut into pieces (FBC107 -> FBC107_1, FBC107_FBChalf_1): each piece by name
+            row["pieces"] = []
+            for piece in pieces:
+                values, inherited = read_one(piece, v.name_of(piece))
+                entry = {"object": v.name_of(piece), "values": values}
+                if inherited:
+                    entry["inherited_from"] = inherited
+                row["pieces"].append(entry)
+            from .ops_edit import ambiguous_pieces, AMBIGUOUS_NOTE
+            if ambiguous_pieces(obj):
+                row["ambiguous_pieces"] = ambiguous_pieces(obj)
+                row["ambiguous_note"] = AMBIGUOUS_NOTE
+        else:
+            row["values"], inherited = read_one(obj, path)
+            if inherited:
+                row["inherited_from"] = inherited
         rows.append(row)
     out = {"properties": properties, "rows": rows}
     if phases:
@@ -339,6 +426,10 @@ def read_values(s, args):
                         "chain.") if applies else
                        ("Values set in each phase only (inherited=false); null = not set there, the PreviousPhase's "
                         "value applies."))
+        from .ops_edit import name_clashes
+        clashes = name_clashes(s.g, paths) if s.program == "input" else {}
+        if clashes:
+            out["name_clash"] = clashes
     return out
 
 
@@ -351,16 +442,28 @@ def list_objects(s, args):
     compact = bool(args.get("compact"))
     rows, parents = [], {}
     windowed = any(ranges.values())
+    # water conditions have no geometry of their own: they take the box of the soil cluster they belong to
+    owners = dict((v.name_of(water), soil) for _, soil, water in soil_water(s.g)) if kind == "water_conditions" \
+        else {}
+
+    def box_of(item):
+        if kind == "water_conditions":
+            soil = owners.get(v.name_of(item))
+            return bounding_box(soil) if soil is not None else None
+        return bounding_box(item)
+
     for collection, index, item in objects_of(s.g, kind):
-        box = bounding_box(item) if windowed else None  # without a window, boxes only for the page shown
+        box = box_of(item) if windowed else None  # without a window, boxes only for the page shown
         if windowed and not _within(box, ranges, mode):
             continue
         rows.append((collection, index, item, box))
-    page = [(c, i, item, box if (windowed or compact) else bounding_box(item))
+    page = [(c, i, item, box if (windowed or compact) else box_of(item))
             for c, i, item, box in rows[offset: offset + limit]]
     objects = []
     for collection, index, item, box in page:
         entry = {"name": v.name_of(item)}
+        if owners.get(entry["name"]) is not None:
+            entry["soil"] = v.name_of(owners[entry["name"]])  # the cluster it belongs to (names need not match)
         if not compact:
             entry["collection"] = collection
             ident = v.plain(v.get(item, "Identification"))
@@ -382,6 +485,17 @@ def list_objects(s, args):
         out["phase"] = v.name_of(phase)
         out["note"] = ("Staged values set in this phase; null = not set here, PLAXIS uses the PreviousPhase's value. "
                        "Values the object's Behaviour or Distribution does not use are left out.")
+        if kind == "water_conditions":
+            out["water_note"] = ("Active here is the water conditions' own Active, not the soil cluster's: setting "
+                                 "Conditions Dry switches it off while the cluster stays active. Use "
+                                 "list_objects(kind=\"soil\", phase=...) for the clusters' Active.")
+        if kind == "flow_bc":
+            out["flow_note"] = ("An inactive flow boundary acts on nothing: its heads and discharges are left out "
+                                "(shown as \"(not used)\" in compare_phases and check_model).")
+    if kind in ("line", "polycurve", "surface", "volume") and any(piece_base(o.get("name")) for o in objects):
+        out["pieces_note"] = ("Names with an extra _1, _2 ... (e.g. Surface_3_1) are the pieces PLAXIS makes in mesh "
+                              "and staged construction modes. Geometry commands (move, delete ...) need the geometry "
+                              "names: set_mode(\"structures\") and list again.")
     if not rows:
         out["note"] = ("None found. Some collections exist only in certain modes (boreholes and soil layers in soil "
                        "mode; lines, polycurves and surfaces in the soil and structures modes) or once the model has "

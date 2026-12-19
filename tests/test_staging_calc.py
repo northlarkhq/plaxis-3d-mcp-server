@@ -39,9 +39,10 @@ def test_set_staged_and_plain_values_with_readback(input_session):
         {"path": "Phase_1", "property": "Deform.MaxSteps", "value": 2500},
         {"path": "PlateMat_1", "property": "Identification", "value": "Wall 2"},
     ]})
-    assert out["changed"] == 4 and out["failed"] == 0
+    # a value the phase already inherits counts as unchanged (before is the value that applied)
+    assert out["changed"] + out.get("unchanged", 0) == 4 and out["failed"] == 0
     rows = out["results"]
-    assert rows[0]["before"] is None and rows[0]["value"] is False and rows[0]["method"] == "setproperties"
+    assert rows[0]["before"] is True and rows[0]["value"] is False and rows[0]["method"] == "setproperties"
     assert rows[1]["value"] == {"ref": "PlateMat_1"}
     assert rows[2]["before"] == 1000 and rows[2]["value"] == 2500
     assert rows[3]["value"] == "Wall 2"
@@ -53,7 +54,7 @@ def test_set_values_reports_failures_per_change(input_session):
         {"path": "PlateMat_1", "property": "TypeName", "value": "x"},
         {"path": "Plate_1_1", "property": "Active", "value": True, "phase": "Phase_2"},
     ]})
-    assert out["failed"] == 2 and out["changed"] == 1
+    assert out["failed"] == 2 and out["changed"] + out.get("unchanged", 0) == 1
     assert "error" in out["results"][0] and "read-only" in out["results"][1]["error"]
 
 
@@ -305,8 +306,9 @@ def test_open_results_needs_a_calculated_phase(input_session, tmp_path):
 
 def test_m2_tools_end_to_end(mcp_server, tmp_path):
     server, hub = mcp_server(extra_env={"TEMP": str(tmp_path), "TMP": str(tmp_path)})
-    assert call(server, "set_values", changes=[{"path": "Plate_1_1", "property": "Active", "value": True}],
-                phase="Phase_2")["changed"] == 1
+    written = call(server, "set_values", changes=[{"path": "Plate_1_1", "property": "Active", "value": True}],
+                   phase="Phase_2")
+    assert written["changed"] + written.get("unchanged", 0) == 1 and written["failed"] == 0
     assert call(server, "set_active", objects=["Plate_1_1"], phases=["Phase_2"], active=False)["objects"][0][
         "Active"] == [False]
     assert call(server, "create", kind="line", points=[[5, 0, 0], [5, 0, -5]])["object"] == "Line_1"

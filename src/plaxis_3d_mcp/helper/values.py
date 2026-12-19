@@ -25,6 +25,19 @@ def member(obj, name):
     return True, value
 
 
+def refresh(obj):
+    """Make plxscripting fetch the object's member list again. It reads the list once per object and keeps it, so
+    members that appear later stay invisible, and a handle can go stale after a save-as."""
+
+    try:
+        if isinstance(getattr(obj, "__dict__", {}).get("_attr_cache"), dict):
+            obj.__dict__["_attr_cache"] = {}
+            return True
+    except Exception:
+        pass
+    return False
+
+
 def get(obj, name, default=None):
     present, value = member(obj, name)
     return value if present else default
@@ -166,7 +179,7 @@ def resolve(root, path, label=None):
             # PLAXIS's own spelling varies (E50Ref, EOedRef, EURRef, cRef): a member equal but for case is taken
             names = members(current) if isinstance(token, str) else []
             same = [m for m in names if m.lower() == token.lower()]
-            if len(same) == 1:
+            if len(same) == 1 and not is_command(getattr(current, same[0], None)):
                 try:
                     current = getattr(current, same[0])
                     walked.append(same[0])
@@ -180,6 +193,10 @@ def resolve(root, path, label=None):
             raise HelperError("NOT_FOUND", "%s has no %r%s." % (
                 where, token, ("; similar: " + ", ".join(close)) if close else ""))
         walked.append(token)
+        if isinstance(token, str) and is_command(current):
+            # g.Echo, g.Activate: PLAXIS commands, not objects
+            raise HelperError("NOT_FOUND", "%s has no object %r (%r is a PLAXIS command)." % (
+                ".".join(str(w) for w in walked[:-1]) or label or "The model", token, token))
     return current
 
 

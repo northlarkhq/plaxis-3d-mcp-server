@@ -103,6 +103,7 @@ class Session(object):
         self.program_name = None
         self.jobs = {}
         self.active_job = None
+        self.refresh_pending = False  # a job opened, created or saved-as a project on its own connection
         self._lock = threading.Lock()
         self._ops = {}
         self.state = {}  # per-session memory for operations (e.g. plots made by this server)
@@ -122,11 +123,34 @@ class Session(object):
         if op not in _NEEDS_NO_CONNECTION:
             self._guard_busy(op, kind)
             self.require_connection()
+            self._refresh_if_pending()
             self._reset_caches()
             self._ping()
         try:
-            return func(self, args or {})
-        except HelperError:
+            from .ops_edit import take_notes
+            take_notes()  # nothing left over from an earlier call
+        except Exception:
+            pass
+        try:
+            result = func(self, args or {})
+            try:
+                from .ops_edit import take_notes
+                notes = take_notes()
+                if notes and isinstance(result, dict):
+                    for key, note in notes.items():
+                        result.setdefault(key, note)
+            except Exception:
+                pass
+            return result
+        except HelperError as exc:
+            if exc.code == "NOT_FOUND" and self.program == "input":
+                try:
+                    from .ops_edit import lag_hint
+                    hint = lag_hint(self.g, exc.message)
+                    if hint and hint not in exc.message:
+                        exc.message += " " + hint
+                except Exception:
+                    pass
             raise
         except Exception as exc:
             if "no active project" in str(exc).lower():
@@ -216,7 +240,30 @@ class Session(object):
             raise HelperError("NOT_CONNECTED", "Not connected to PLAXIS %s; call connect." % self.program.title(),
                               retryable=True)
 
+    def _refresh_if_pending(self):
+        """Reconnect once after a job opened, created or saved-as a project on its own connection. This connection's
+        proxies still belong to the old project, and PLAXIS objects keep their GUIDs across copies of a model, so a
+        cached proxy can answer for the new project with stale content (seen in PLAXIS 2D 2025.1: design approach
+        factor tables read as empty; after a save-as, "GUID does not refer to object in registry").
+        reset_caches alone does not clear the proxy factory's object cache."""
+
+        if not self.refresh_pending or self.active_job is not None or not self.settings:
+            return
+        self.refresh_pending = False
+        try:
+            self.connect(self.settings)
+        except HelperError:
+            raise
+        except Exception as exc:
+            raise from_plaxis(exc, "Could not reconnect to PLAXIS %s after the project changed."
+                              % self.program.title(), code="CONNECTION_FAILED")
+
     def _reset_caches(self):
+        try:
+            from .ops_edit import clear_piece_index
+            clear_piece_index()  # pieces found in one request may be cut or renamed before the next
+        except Exception:
+            pass
         reset = getattr(self.server, "reset_caches", None)
         if callable(reset):
             try:
@@ -283,7 +330,13 @@ class Session(object):
         try:
             job.state = "running"
             server, g = own if own else (self.server, self.g)
+            from .ops_edit import take_notes
+            take_notes()
             job.result = runner(server, g, job)
+            notes = take_notes()  # e.g. a mesh PLAXIS dropped when the job switched mode
+            if notes and isinstance(job.result, dict):
+                for key, note in notes.items():
+                    job.result.setdefault(key, note)
             job.state = "done"
         except JobCancelled:
             job.state = "cancelled"
