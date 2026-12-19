@@ -3,13 +3,13 @@
   "name": "io.github.northlarkhq/plaxis-3d-mcp-server",
   "title": "PLAXIS 3D (unofficial)",
   "description": "Unofficial MCP server for PLAXIS 3D on Windows: build staged models, run calculations, read results.",
-  "version": "0.1.9",
+  "version": "0.1.10",
   "repository": { "url": "https://github.com/northlarkhq/plaxis-3d-mcp-server", "source": "github" },
   "packages": [
     {
       "registryType": "mcpb",
-      "identifier": "https://github.com/northlarkhq/plaxis-3d-mcp-server/releases/download/v0.1.9/plaxis-3d-0.1.9.mcpb",
-      "fileSha256": "98bc385d34de1ae11b085569993a409de586130b8a2839642057b1cc7bc8ef68",
+      "identifier": "https://github.com/northlarkhq/plaxis-3d-mcp-server/releases/download/v0.1.10/plaxis-3d-0.1.10.mcpb",
+      "fileSha256": "00c78653126957b4929674d56741763d4db8c8ca2fa8466e20d2accad2d9eeb5",
       "transport": { "type": "stdio" }
     }
   ]
